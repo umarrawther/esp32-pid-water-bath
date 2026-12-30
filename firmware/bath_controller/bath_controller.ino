@@ -1,4 +1,4 @@
-// bath_controller.ino - PID water bath controller, version 1
+// bath_controller.ino - PID water bath controller, version 2 (adds PID mode)
 // Reads the probe, runs a controller and drives the heater with slow PWM (Pulse Width Modulation)
 // all at once using millis() timing (no delay()).
 // TEST SETUP: the "heater" is the onboard LED on pin 2. Once I test later this pin will change to the pin wired to the MOSFET pin
@@ -8,7 +8,7 @@
 
 // ---------- Pins ----------
 const int ONE_WIRE_PIN = 4;    // probe data wire (D4)
-const int HEATER_PIN   = 2;    // onboard LED for now
+const int HEATER_PIN   = 2;    // onboard LED for now -> change to 26 once the MOSFET module is wired
 
 // ---------- Timing ----------
 const unsigned long SAMPLE_MS = 1000;  // read temperature once per second
@@ -21,7 +21,20 @@ const float MAX_SETPOINT = 55.0;  // the 30 W heater can't go much higher anyway
 // ---------- Control ----------
 const float HYSTERESIS = 0.5;     // on/off control: switch at setpoint +/- 0.5 C
 
-enum Mode { MODE_OFF, MODE_MANUAL, MODE_ONOFF };
+// PID gains (change live with: GAINS <kp> <ki> <kd>)
+// Units: kp = % power per C of error, ki = % per (C * s), kd = % per (C / s)
+// Starting values: tuned in python/simulate.py on estimated bath parameters. Re-tune after the real step test.
+float kp = 30.0;
+float ki = 0.04;
+float kd = 0.0;
+
+// PID memory (kept between samples)
+float integral  = 0.0;    // the I term, stored in % power (clamped to 0-100: anti-windup)
+float prevTemp  = 0.0;    // last reading, for the D term
+float dFiltered = 0.0;    // smoothed rate of change, C/s (the probe steps in 0.0625 C)
+const float D_FILTER = 0.2;  // 0-1, smaller = smoother derivative
+
+enum Mode { MODE_OFF, MODE_MANUAL, MODE_ONOFF, MODE_PID };
 Mode mode = MODE_OFF;
 
 OneWire oneWire(ONE_WIRE_PIN);
@@ -47,8 +60,8 @@ void setup() {
   sensors.setWaitForConversion(false);   // don't freeze while the probe measures
   sensors.requestTemperatures();         // start the first measurement
 
-  Serial.println("BATH CONTROLLER v1 STARTED");
-  Serial.println("Commands: OFF | MAN <0-100> | ONOFF <setpoint> | RESET");
+  Serial.println("BATH CONTROLLER v2 STARTED");
+  Serial.println("Commands: OFF | MAN <0-100> | ONOFF <setpoint> | PID <setpoint> | GAINS [kp ki kd] | RESET");
   Serial.println("DATA columns: time_s,temp_C,setpoint_C,power_pct,mode");
 
   lastSample  = millis();
@@ -110,7 +123,44 @@ void updateControl() {
       power = 0;                         // too hot: off
     }
     // inside the band: keep the previous power (stops rapid flicking)
+  } else if (mode == MODE_PID) {
+    power = computePID();
   }
+}
+
+// PID: power = P + I + D, recalculated once per second
+float computePID() {
+  const float dt = SAMPLE_MS / 1000.0;   // 1 s between samples
+  float error = setpoint - tempC;        // positive = too cold
+
+  // P: push proportional to how far off we are right now
+  float pTerm = kp * error;
+
+  // D: react to how fast the temperature is changing.
+  // Uses the measurement (not the error) so changing the setpoint doesn't cause a spike,
+  // and is low-pass filtered because the probe only moves in 0.0625 C steps.
+  float rate = (tempC - prevTemp) / dt;
+  dFiltered += D_FILTER * (rate - dFiltered);
+  float dTerm = -kd * dFiltered;
+  prevTemp = tempC;
+
+  // I: slowly builds up to remove the leftover (steady-state) error.
+  // Anti-windup: only keep integrating if that wouldn't push an already-maxed output further.
+  float trial = integral + ki * error * dt;
+  float unclamped = pTerm + trial + dTerm;
+  bool pushingHigh = unclamped > 100 && error > 0;
+  bool pushingLow  = unclamped < 0   && error < 0;
+  if (!pushingHigh && !pushingLow) {
+    integral = constrain(trial, 0, 100);
+  }
+
+  return constrain(pTerm + integral + dTerm, 0, 100);
+}
+
+void resetPID() {
+  integral  = 0;
+  prevTemp  = tempC;   // no fake derivative kick on the first sample
+  dFiltered = 0;
 }
 
 // ---------- Slow PWM ----------
@@ -137,6 +187,7 @@ const char* modeName() {
   if (fault) return "FAULT";
   if (mode == MODE_MANUAL) return "MAN";
   if (mode == MODE_ONOFF) return "ONOFF";
+  if (mode == MODE_PID) return "PID";
   return "OFF";
 }
 
@@ -186,7 +237,37 @@ void handleCommand(String cmd) {
       Serial.print(setpoint, 1);
       Serial.println(" C");
     }
+  } else if (cmd.startsWith("PID ")) {
+    float sp = cmd.substring(4).toFloat();
+    if (sp < 15 || sp > MAX_SETPOINT) {
+      Serial.println("Refused: setpoint must be between 15 and 55 C");
+    } else {
+      setpoint = sp;
+      if (mode != MODE_PID) resetPID();   // fresh start when entering PID; keep the I term if only the setpoint changes
+      mode = MODE_PID;
+      Serial.print("OK: PID control, setpoint ");
+      Serial.print(setpoint, 1);
+      Serial.println(" C");
+    }
+  } else if (cmd == "GAINS" || cmd.startsWith("GAINS ")) {
+    if (cmd.length() > 6) {
+      // read three numbers separated by spaces
+      String rest = cmd.substring(6);
+      rest.trim();
+      int a = rest.indexOf(' ');
+      int b = rest.indexOf(' ', a + 1);
+      if (a < 0 || b < 0) {
+        Serial.println("Refused: use GAINS <kp> <ki> <kd>");
+        return;
+      }
+      kp = rest.substring(0, a).toFloat();
+      ki = rest.substring(a + 1, b).toFloat();
+      kd = rest.substring(b + 1).toFloat();
+    }
+    Serial.print("GAINS kp=");  Serial.print(kp, 3);
+    Serial.print(" ki=");       Serial.print(ki, 4);
+    Serial.print(" kd=");       Serial.println(kd, 3);
   } else {
-    Serial.println("Unknown command. Use: OFF | MAN <0-100> | ONOFF <setpoint> | RESET");
+    Serial.println("Unknown command. Use: OFF | MAN <0-100> | ONOFF <sp> | PID <sp> | GAINS [kp ki kd] | RESET");
   }
 }
